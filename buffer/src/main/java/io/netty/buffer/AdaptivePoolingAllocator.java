@@ -1668,6 +1668,14 @@ final class AdaptivePoolingAllocator {
             release();
         }
 
+        /**
+         * Returns the NIO view of the segment that starts at {@code startIndex}, for the buffer that holds it.
+         * The view starts at the segment and is at least {@code capacity} bytes long.
+         */
+        ByteBuffer segmentNioBuffer(int startIndex, int capacity) {
+            return delegate.nioBuffer(startIndex, capacity);
+        }
+
         void markToDeallocate() {
             release();
         }
@@ -1810,7 +1818,15 @@ final class AdaptivePoolingAllocator {
         private static final int DEALLOCATED = Integer.MIN_VALUE;
         private static final AtomicIntegerFieldUpdater<SizeClassedChunk> STATE =
                 AtomicIntegerFieldUpdater.newUpdater(SizeClassedChunk.class, "state");
+        private static final AtomicReferenceFieldUpdater<SizeClassedChunk, ByteBuffer[]> SEGMENT_NIO_BUFFERS =
+                AtomicReferenceFieldUpdater.newUpdater(SizeClassedChunk.class, ByteBuffer[].class,
+                        "segmentNioBuffers");
         private volatile int state;
+        // The NIO views of the segments, one slot per segment, created when a buffer first asks for one. Segments
+        // have a fixed place and size, so the view of a segment outlives the buffers that hold it one after another
+        // and a buffer doesn't create its own. A slot is only read and written by the buffer that holds its segment;
+        // the free lists hand the segment over to the next buffer, and its slot with it.
+        private volatile ByteBuffer[] segmentNioBuffers;
         private final int segments;
         private final int segmentSize;
         private final MpscIntQueue externalFreeList;
@@ -1934,6 +1950,23 @@ final class AdaptivePoolingAllocator {
                 boolean segmentReturned = externalFreeList.offer(startIndex);
                 assert segmentReturned : "Unable to return segment " + startIndex + " to free list";
             }
+        }
+
+        @Override
+        ByteBuffer segmentNioBuffer(int startIndex, int capacity) {
+            ByteBuffer[] nioBuffers = segmentNioBuffers;
+            if (nioBuffers == null) {
+                nioBuffers = new ByteBuffer[segments];
+                if (!SEGMENT_NIO_BUFFERS.compareAndSet(this, null, nioBuffers)) {
+                    nioBuffers = segmentNioBuffers;
+                }
+            }
+            int segment = startIndex / segmentSize;
+            ByteBuffer nioBuffer = nioBuffers[segment];
+            if (nioBuffer == null) {
+                nioBuffers[segment] = nioBuffer = delegate.nioBuffer(startIndex, segmentSize);
+            }
+            return nioBuffer;
         }
 
         @Override
@@ -2344,7 +2377,8 @@ final class AdaptivePoolingAllocator {
 
         private ByteBuffer internalNioBuffer() {
             if (tmpNioBuf == null) {
-                tmpNioBuf = rootParent().nioBuffer(startIndex, maxFastCapacity);
+                rootParent();
+                tmpNioBuf = chunk.segmentNioBuffer(startIndex, maxFastCapacity);
             }
             return (ByteBuffer) tmpNioBuf.clear();
         }
