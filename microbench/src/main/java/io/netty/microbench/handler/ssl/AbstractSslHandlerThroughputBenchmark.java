@@ -14,6 +14,7 @@
  */
 package io.netty.microbench.handler.ssl;
 
+import io.netty.buffer.AdaptiveByteBufAllocator;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.PooledByteBufAllocator;
@@ -49,13 +50,33 @@ public abstract class AbstractSslHandlerThroughputBenchmark extends AbstractSslH
         abstract ByteBuf newBuffer(ByteBufAllocator allocator, int size);
     }
 
+    @Param
+    public AllocatorType allocatorType;
+
+    public enum AllocatorType {
+        POOLED {
+            @Override
+            ByteBufAllocator newAllocator() {
+                return new PooledByteBufAllocator(true);
+            }
+        },
+        ADAPTIVE {
+            @Override
+            ByteBufAllocator newAllocator() {
+                return new AdaptiveByteBufAllocator(true);
+            }
+        };
+
+        abstract ByteBufAllocator newAllocator();
+    }
+
     protected ByteBuf wrapSrcBuffer;
     protected EmbeddedChannel channel;
     private ByteBufAllocator allocator;
 
     @Setup(Level.Iteration)
     public final void setup() throws Exception {
-        allocator = new PooledByteBufAllocator(true);
+        allocator = allocatorType.newAllocator();
 
         initSslHandlers(allocator);
 

@@ -71,6 +71,7 @@ import javax.security.cert.X509Certificate;
 import static io.netty.handler.ssl.OpenSsl.memoryAddress;
 import static io.netty.handler.ssl.SslUtils.SSL_RECORD_HEADER_LENGTH;
 import static io.netty.util.internal.EmptyArrays.EMPTY_STRINGS;
+import static io.netty.util.internal.MathUtil.isOutOfBounds;
 import static io.netty.util.internal.ObjectUtil.checkNotNull;
 import static io.netty.util.internal.ObjectUtil.checkNotNullArrayParam;
 import static io.netty.util.internal.ObjectUtil.checkNotNullWithIAE;
@@ -703,7 +704,7 @@ public class ReferenceCountedOpenSslEngine extends SSLEngine implements Referenc
         final int sslRead;
         final int pos = dst.position();
         if (dst.isDirect()) {
-            sslRead = SSL.readFromSSL(ssl, bufferAddress(dst) + pos, dst.limit() - pos);
+            sslRead = readPlaintextData(bufferAddress(dst) + pos, dst.limit() - pos);
             if (sslRead > 0) {
                 dst.position(pos + sslRead);
             }
@@ -724,6 +725,13 @@ public class ReferenceCountedOpenSslEngine extends SSLEngine implements Referenc
         }
 
         return sslRead;
+    }
+
+    /**
+     * Read plaintext data from the OpenSSL internal BIO into the memory at the given address.
+     */
+    private int readPlaintextData(long address, int length) throws SSLException {
+        return SSL.readFromSSL(ssl, address, length);
     }
 
     /**
@@ -1529,6 +1537,106 @@ public class ReferenceCountedOpenSslEngine extends SSLEngine implements Referenc
 
     public final SSLEngineResult unwrap(final ByteBuffer[] srcs, final ByteBuffer[] dsts) throws SSLException {
         return unwrap(srcs, 0, srcs.length, dsts, 0, dsts.length);
+    }
+
+    /**
+     * Unwraps {@code srcLength} bytes of {@code src} into {@code dst} through the memory addresses of the two
+     * buffers, so that no {@link ByteBuffer} view of them is needed. Once the handshake is finished, this does for
+     * the two regions what {@link #unwrap(ByteBuffer[], int, int, ByteBuffer[], int, int)} does for a direct source
+     * and a direct destination buffer. The indices of the buffers are not changed, the result tells how many bytes
+     * were consumed and produced.
+     *
+     * @return the result, or {@code null} if nothing was done because this method doesn't handle the state of the
+     *         engine or the kind of the buffers, in which case the caller has to use another {@code unwrap} method.
+     */
+    final SSLEngineResult unwrap(ByteBuf src, int srcIndex, int srcLength, ByteBuf dst, int dstIndex, int dstLength)
+            throws SSLException {
+        if (srcLength <= 0 || dstLength <= 0 || !src.hasMemoryAddress() || !dst.hasMemoryAddress() ||
+                dst.isReadOnly()) {
+            return null;
+        }
+        if (isOutOfBounds(srcIndex, srcLength, src.capacity())) {
+            throw new IndexOutOfBoundsException("srcIndex: " + srcIndex + ", srcLength: " + srcLength +
+                    " (expected: range(0, " + src.capacity() + "))");
+        }
+        if (isOutOfBounds(dstIndex, dstLength, dst.capacity())) {
+            throw new IndexOutOfBoundsException("dstIndex: " + dstIndex + ", dstLength: " + dstLength +
+                    " (expected: range(0, " + dst.capacity() + "))");
+        }
+        synchronized (this) {
+            // Everything else (handshake, one record per call, closed engine) is left to the general method.
+            if (handshakeState != HandshakeState.FINISHED || jdkCompatibilityMode || isInboundDone || destroyed) {
+                return null;
+            }
+            final long srcAddress = src.memoryAddress() + srcIndex;
+            final long dstAddress = dst.memoryAddress() + dstIndex;
+            final SSLEngineResult.HandshakeStatus status = NOT_HANDSHAKING;
+            int bytesProduced = 0;
+            int bytesConsumed = 0;
+            int pendingEncryptedBytes = srcLength;
+            try {
+                SSL.bioSetByteBuffer(networkBIO, srcAddress, srcLength, false);
+                for (;;) {
+                    int bytesRead;
+                    try {
+                        bytesRead = readPlaintextData(dstAddress + bytesProduced, dstLength - bytesProduced);
+                    } catch (SSLException e) {
+                        // Ensure we correctly handle the error stack.
+                        return handleUnwrapException(bytesConsumed, bytesProduced, e);
+                    }
+                    // We only know what has been consumed after we let SSL decrypt the data.
+                    int localBytesConsumed = pendingEncryptedBytes - SSL.bioLengthByteBuffer(networkBIO);
+                    bytesConsumed += localBytesConsumed;
+                    pendingEncryptedBytes -= localBytesConsumed;
+
+                    if (bytesRead > 0) {
+                        bytesProduced += bytesRead;
+
+                        if (bytesProduced == dstLength) {
+                            return sslPending0() > 0 ?
+                                    newResult(BUFFER_OVERFLOW, status, bytesConsumed, bytesProduced) :
+                                    newResultMayFinishHandshake(isInboundDone() ? CLOSED : OK, status,
+                                            bytesConsumed, bytesProduced);
+                        }
+                        if (pendingEncryptedBytes == 0) {
+                            // We consumed all data.
+                            break;
+                        }
+                    } else {
+                        int sslError = SSL.getError(ssl, bytesRead);
+                        if (sslError == SSL.SSL_ERROR_WANT_READ || sslError == SSL.SSL_ERROR_WANT_WRITE) {
+                            // More data is needed, and there is no other source buffer to take it from.
+                            break;
+                        } else if (sslError == SSL.SSL_ERROR_ZERO_RETURN) {
+                            // This means the connection was shutdown correctly, close inbound and outbound
+                            if (!receivedShutdown) {
+                                closeAll();
+                            }
+                            return newResultMayFinishHandshake(isInboundDone() ? CLOSED : OK, status,
+                                    bytesConsumed, bytesProduced);
+                        } else if (sslError == SSL.SSL_ERROR_WANT_X509_LOOKUP ||
+                                sslError == SSL.SSL_ERROR_WANT_CERTIFICATE_VERIFY ||
+                                sslError == SSL.SSL_ERROR_WANT_PRIVATE_KEY_OPERATION) {
+                            return newResult(isInboundDone() ? CLOSED : OK,
+                                    NEED_TASK, bytesConsumed, bytesProduced);
+                        } else {
+                            return sslReadErrorResult(sslError, SSL.getLastErrorNumber(), bytesConsumed,
+                                    bytesProduced);
+                        }
+                    }
+                }
+            } finally {
+                SSL.bioClearByteBuffer(networkBIO);
+                rejectRemoteInitiatedRenegotiation();
+            }
+
+            // Check to see if we received a close_notify message from the peer.
+            if (!receivedShutdown && (SSL.getShutdown(ssl) & SSL.SSL_RECEIVED_SHUTDOWN) == SSL.SSL_RECEIVED_SHUTDOWN) {
+                closeAll();
+            }
+
+            return newResultMayFinishHandshake(isInboundDone() ? CLOSED : OK, status, bytesConsumed, bytesProduced);
+        }
     }
 
     private ByteBuffer[] singleSrcBuffer(ByteBuffer src) {
