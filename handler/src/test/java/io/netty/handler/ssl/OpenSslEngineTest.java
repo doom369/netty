@@ -18,6 +18,7 @@ package io.netty.handler.ssl;
 import io.netty.buffer.AbstractByteBufAllocator;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.Unpooled;
 import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.handler.ssl.ApplicationProtocolConfig.Protocol;
 import io.netty.handler.ssl.ApplicationProtocolConfig.SelectedListenerFailureBehavior;
@@ -92,6 +93,7 @@ import static io.netty.handler.ssl.SslProvider.OPENSSL;
 import static io.netty.handler.ssl.SslProvider.isOptionSupported;
 import static io.netty.internal.tcnative.SSL.SSL_CVERIFY_IGNORED;
 import static java.lang.Integer.MAX_VALUE;
+import static java.lang.Math.min;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -1514,6 +1516,237 @@ public class OpenSslEngineTest extends SSLEngineTest {
         }
         received.flip();
         assertEquals(ByteBuffer.wrap(plaintext), received, "seed " + seed);
+    }
+
+    @MethodSource("newTestParams")
+    @ParameterizedTest
+    public void testUnwrapRandomRecordsThroughMemoryAddress(SSLEngineTestParam param) throws Exception {
+        SSLEngine[] engines = newEnginesWithNonJdkCompatibilityModeServer(param, UnpooledByteBufAllocator.DEFAULT);
+        SSLEngine client = engines[0];
+        SSLEngine server = engines[1];
+        try {
+            handshake(param.type(), param.delegate(), client, server);
+            ReferenceCountedOpenSslEngine serverEngine = unwrapEngine(server);
+            // Fixed seeds, so that a failure can be reproduced.
+            for (long seed = 0; seed < 10; seed++) {
+                unwrapRandomRecordsThroughMemoryAddress(seed, client, serverEngine);
+            }
+        } finally {
+            cleanupClientSslEngine(client);
+            cleanupServerSslEngine(server);
+        }
+    }
+
+    private static void unwrapRandomRecordsThroughMemoryAddress(
+            long seed, SSLEngine client, ReferenceCountedOpenSslEngine server) throws SSLException {
+        SplittableRandom random = new SplittableRandom(seed);
+        int[] recordLengths = new int[1 + random.nextInt(16)];
+        int plaintextLength = 0;
+        for (int i = 0; i < recordLengths.length; i++) {
+            recordLengths[i] = random.nextBoolean() ? 1 + random.nextInt(64) : 1 + random.nextInt(MAX_PLAINTEXT_LENGTH);
+            plaintextLength += recordLengths[i];
+        }
+        byte[] plaintext = new byte[plaintextLength];
+        PlatformDependent.splittableRandomNextBytes(random, plaintext);
+        ByteBuffer enc = ByteBuffer.allocate(recordLengths.length * client.getSession().getPacketBufferSize());
+        for (int i = 0, offset = 0; i < recordLengths.length; offset += recordLengths[i++]) {
+            SSLEngineResult result = client.wrap(ByteBuffer.wrap(plaintext, offset, recordLengths[i]), enc);
+            assertEquals(SSLEngineResult.Status.OK, result.getStatus());
+        }
+        enc.flip();
+        int wireLength = enc.remaining();
+        int applicationBufferSize = server.getSession().getApplicationBufferSize();
+        // The source and the destination are in the middle of their buffers, between bytes that must not change.
+        int srcIndex = 1 + random.nextInt(64);
+        ByteBuf src = Unpooled.directBuffer(srcIndex + wireLength);
+        int dstPadding = 64;
+        byte guard = (byte) 0xA5;
+        ByteBuf dst = Unpooled.directBuffer(applicationBufferSize + 2 * dstPadding);
+        try {
+            assumeTrue(src.hasMemoryAddress() && dst.hasMemoryAddress());
+            src.setBytes(srcIndex, enc);
+            ByteBuffer received = ByteBuffer.allocate(plaintextLength);
+            int consumed = 0;
+            boolean stalled = false;
+            for (int call = 0; consumed < wireLength || received.hasRemaining(); call++) {
+                String message = "seed " + seed + ", call " + call + ", consumed " + consumed + " of " + wireLength +
+                        ", received " + received.position() + " of " + plaintextLength;
+                assertThat(call).as(message).isLessThan(10000);
+
+                // After a call that made no progress, pass all data and as much space as the engine asks for.
+                int available = wireLength - consumed;
+                int length = stalled || random.nextBoolean() ? available : random.nextInt(available + 1);
+                int dstIndex = dstPadding - random.nextInt(dstPadding);
+                int dstLength = stalled ? applicationBufferSize : 1 + random.nextInt(applicationBufferSize);
+                dst.setIndex(0, dst.capacity()).setZero(0, dst.capacity());
+                for (int i = 0; i < dst.capacity(); i++) {
+                    dst.setByte(i, guard);
+                }
+                int readerIndex = random.nextInt(dst.capacity());
+                dst.setIndex(readerIndex, readerIndex);
+
+                SSLEngineResult result = server.unwrap(src, srcIndex + consumed, length, dst, dstIndex, dstLength);
+                if (length == 0) {
+                    // Without encrypted bytes, what the engine already decrypted is left to the general method.
+                    assertNull(result, message);
+                    result = server.unwrap(src.nioBuffer(srcIndex + consumed, 0), dst.nioBuffer(dstIndex, dstLength));
+                } else {
+                    assertThat(result).as(message).isNotNull();
+                }
+                message += ", " + result;
+                assertThat(result.getStatus()).as(message).isIn(SSLEngineResult.Status.OK,
+                        SSLEngineResult.Status.BUFFER_OVERFLOW, SSLEngineResult.Status.BUFFER_UNDERFLOW);
+                assertThat(result.bytesConsumed()).as(message).isBetween(0, length);
+                assertThat(result.bytesProduced()).as(message).isBetween(0, min(dstLength, received.remaining()));
+                // the indices of the buffers are left alone
+                assertEquals(readerIndex, dst.readerIndex(), message);
+                assertEquals(readerIndex, dst.writerIndex(), message);
+                // nothing is written outside the produced bytes
+                for (int i = 0; i < dstIndex; i++) {
+                    assertEquals(guard, dst.getByte(i), message);
+                }
+                for (int i = dstIndex + result.bytesProduced(); i < dst.capacity(); i++) {
+                    assertEquals(guard, dst.getByte(i), message);
+                }
+                byte[] produced = new byte[result.bytesProduced()];
+                dst.getBytes(dstIndex, produced);
+                received.put(produced);
+
+                consumed += result.bytesConsumed();
+                boolean progress = result.bytesConsumed() > 0 || result.bytesProduced() > 0;
+                assertTrue(progress || length < available || dstLength < applicationBufferSize, message);
+                stalled = !progress;
+            }
+            received.flip();
+            assertEquals(ByteBuffer.wrap(plaintext), received, "seed " + seed);
+        } finally {
+            src.release();
+            dst.release();
+        }
+    }
+
+    @MethodSource("newTestParams")
+    @ParameterizedTest
+    public void testUnwrapThroughMemoryAddressLeavesOtherCasesToTheGeneralMethod(SSLEngineTestParam param)
+            throws Exception {
+        SSLEngine[] engines = newEnginesWithNonJdkCompatibilityModeServer(param, UnpooledByteBufAllocator.DEFAULT);
+        SSLEngine client = engines[0];
+        SSLEngine server = engines[1];
+        ByteBuf src = Unpooled.directBuffer(1024);
+        ByteBuf dst = Unpooled.directBuffer(1024);
+        ByteBuf heap = Unpooled.buffer(1024);
+        try {
+            assumeTrue(src.hasMemoryAddress() && dst.hasMemoryAddress());
+            final ReferenceCountedOpenSslEngine serverEngine = unwrapEngine(server);
+            // the handshake is not finished
+            assertNull(serverEngine.unwrap(src, 0, 512, dst, 0, 1024));
+            handshake(param.type(), param.delegate(), client, server);
+
+            ByteBuffer enc = ByteBuffer.allocate(client.getSession().getPacketBufferSize());
+            byte[] plaintext = "netty".getBytes(CharsetUtil.US_ASCII);
+            assertEquals(SSLEngineResult.Status.OK, client.wrap(ByteBuffer.wrap(plaintext), enc).getStatus());
+            enc.flip();
+            final int length = enc.remaining();
+            src.setBytes(0, enc);
+
+            // nothing to unwrap, no space, and buffers without a memory address
+            assertNull(serverEngine.unwrap(src, 0, 0, dst, 0, 1024));
+            assertNull(serverEngine.unwrap(src, 0, length, dst, 0, 0));
+            assertNull(serverEngine.unwrap(heap, 0, length, dst, 0, 1024));
+            assertNull(serverEngine.unwrap(src, 0, length, heap, 0, 1024));
+            assertNull(serverEngine.unwrap(src, 0, length, dst.asReadOnly(), 0, 1024));
+
+            final ByteBuf source = src;
+            final ByteBuf destination = dst;
+            assertThrows(IndexOutOfBoundsException.class, new Executable() {
+                @Override
+                public void execute() throws Throwable {
+                    serverEngine.unwrap(source, source.capacity() - length + 1, length, destination, 0, 1024);
+                }
+            });
+            assertThrows(IndexOutOfBoundsException.class, new Executable() {
+                @Override
+                public void execute() throws Throwable {
+                    serverEngine.unwrap(source, -1, length, destination, 0, 1024);
+                }
+            });
+            assertThrows(IndexOutOfBoundsException.class, new Executable() {
+                @Override
+                public void execute() throws Throwable {
+                    serverEngine.unwrap(source, 0, length, destination, 1, 1024);
+                }
+            });
+
+            SSLEngineResult result = serverEngine.unwrap(src, 0, length, dst, 0, 1024);
+            assertThat(result).isNotNull();
+            assertEquals(SSLEngineResult.Status.OK, result.getStatus());
+            assertEquals(length, result.bytesConsumed());
+            assertEquals(plaintext.length, result.bytesProduced());
+            byte[] produced = new byte[plaintext.length];
+            dst.getBytes(0, produced);
+            assertArrayEquals(plaintext, produced);
+
+            // the close_notify of the peer closes the engine
+            client.closeOutbound();
+            enc.clear();
+            assertEquals(SSLEngineResult.Status.CLOSED, client.wrap(ByteBuffer.allocate(0), enc).getStatus());
+            enc.flip();
+            int closeNotifyLength = enc.remaining();
+            src.setBytes(0, enc);
+            result = serverEngine.unwrap(src, 0, closeNotifyLength, dst, 0, 1024);
+            assertThat(result).isNotNull();
+            assertEquals(SSLEngineResult.Status.CLOSED, result.getStatus());
+            assertEquals(closeNotifyLength, result.bytesConsumed());
+            assertEquals(0, result.bytesProduced());
+            assertTrue(server.isInboundDone());
+            // a closed engine
+            assertNull(serverEngine.unwrap(src, 0, closeNotifyLength, dst, 0, 1024));
+        } finally {
+            src.release();
+            dst.release();
+            heap.release();
+            cleanupClientSslEngine(client);
+            cleanupServerSslEngine(server);
+        }
+    }
+
+    @MethodSource("newTestParams")
+    @ParameterizedTest
+    public void testUnwrapThroughMemoryAddressFailsOnCorruptedRecord(SSLEngineTestParam param) throws Exception {
+        SSLEngine[] engines = newEnginesWithNonJdkCompatibilityModeServer(param, UnpooledByteBufAllocator.DEFAULT);
+        SSLEngine client = engines[0];
+        SSLEngine server = engines[1];
+        final ByteBuf src = Unpooled.directBuffer(1024);
+        final ByteBuf dst = Unpooled.directBuffer(1024);
+        try {
+            assumeTrue(src.hasMemoryAddress() && dst.hasMemoryAddress());
+            handshake(param.type(), param.delegate(), client, server);
+            final ReferenceCountedOpenSslEngine serverEngine = unwrapEngine(server);
+
+            ByteBuffer enc = ByteBuffer.allocate(client.getSession().getPacketBufferSize());
+            client.wrap(ByteBuffer.wrap(new byte[64]), enc);
+            enc.flip();
+            final int length = enc.remaining();
+            src.setBytes(0, enc);
+            // flip a bit of the encrypted payload, so that the record fails authentication
+            src.setByte(length - 1, src.getByte(length - 1) ^ 1);
+
+            SSLEngineResult result;
+            try {
+                result = serverEngine.unwrap(src, 0, length, dst, 0, 1024);
+            } catch (SSLException expected) {
+                return;
+            }
+            // the alert for the peer has to be wrapped first, then the engine fails
+            assertThat(result).isNotNull();
+            assertEquals(SSLEngineResult.HandshakeStatus.NEED_WRAP, result.getHandshakeStatus());
+            assertEquals(0, result.bytesProduced());
+        } finally {
+            src.release();
+            dst.release();
+            cleanupClientSslEngine(client);
+            cleanupServerSslEngine(server);
+        }
     }
 
     private static ByteBuffer[] newRandomSrcs(BufferType type, SplittableRandom random, byte[] data, int offset,

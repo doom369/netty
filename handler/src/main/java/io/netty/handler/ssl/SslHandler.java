@@ -280,8 +280,12 @@ public class SslHandler extends ByteToMessageDecoder implements ChannelOutboundH
                         handler.singleBuffer[0] = null;
                     }
                 } else {
-                    result = handler.engine.unwrap(toByteBuffer(in, in.readerIndex(), len),
-                        toByteBuffer(out, writerIndex, out.writableBytes()));
+                    // Buffers with a memory address are unwrapped through it, without a ByteBuffer view of them.
+                    SSLEngineResult memoryAddressResult = ((ReferenceCountedOpenSslEngine) handler.engine).unwrap(
+                            in, in.readerIndex(), len, out, writerIndex, out.writableBytes());
+                    result = memoryAddressResult != null ? memoryAddressResult :
+                            handler.engine.unwrap(toByteBuffer(in, in.readerIndex(), len),
+                                    toByteBuffer(out, writerIndex, out.writableBytes()));
                 }
                 out.writerIndex(writerIndex + result.bytesProduced());
                 return result;
