@@ -28,17 +28,22 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.lang.reflect.Array;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Deque;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.SplittableRandom;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -112,6 +117,94 @@ public class AdaptiveByteBufAllocatorTest extends AbstractByteBufAllocatorTest<A
     // addresses avoids reading memory through a wrong one.
     private static void assertMemoryAddressMatchesTheNioBuffer(ByteBuf buf) {
         assertEquals(PlatformDependent.directBufferAddress(buf.nioBuffer(0, buf.capacity())), buf.memoryAddress());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    public void testInternalNioBufferIsKeptWithItsSegment(boolean direct) {
+        AdaptiveByteBufAllocator allocator = newAllocator(direct);
+        int size = 1024;
+        int segmentsPerChunk = AdaptivePoolingAllocator.MIN_CHUNK_SIZE / size;
+        int allocations = 8 * segmentsPerChunk;
+        Set<ByteBuffer> nioBuffers = Collections.newSetFromMap(new IdentityHashMap<ByteBuffer, Boolean>());
+        for (int i = 0; i < allocations; i++) {
+            ByteBuf buf = direct ? allocator.directBuffer(size) : allocator.heapBuffer(size);
+            try {
+                ByteBuffer nioBuffer = buf.internalNioBuffer(0, size);
+                assertThat(nioBuffer.remaining()).isEqualTo(size);
+                // the buffer sees what is written through the view of the segment it holds now
+                nioBuffer.put(nioBuffer.position() + size - 1, (byte) i);
+                assertThat(buf.getByte(size - 1)).isEqualTo((byte) i);
+                nioBuffers.add(nioBuffer);
+            } finally {
+                buf.release();
+            }
+        }
+        // One buffer is alive at a time, so a single chunk serves every allocation and a view is only created for
+        // a segment that had none.
+        assertThat(nioBuffers).hasSizeLessThanOrEqualTo(segmentsPerChunk);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    public void testInternalNioBuffersOfLiveBuffersAreDistinct(boolean direct) {
+        AdaptiveByteBufAllocator allocator = newAllocator(direct);
+        int size = 1024;
+        // more buffers than a chunk has segments
+        int count = 2 * AdaptivePoolingAllocator.MIN_CHUNK_SIZE / size + 1;
+        List<ByteBuf> bufs = new ArrayList<ByteBuf>(count);
+        try {
+            // The second round gets segments that already have a view.
+            for (int round = 0; round < 2; round++) {
+                for (int i = 0; i < count; i++) {
+                    ByteBuf buf = direct ? allocator.directBuffer(size) : allocator.heapBuffer(size);
+                    bufs.add(buf);
+                    ByteBuffer nioBuffer = buf.internalNioBuffer(0, size);
+                    int position = nioBuffer.position();
+                    nioBuffer.putInt(position, i + round);
+                    nioBuffer.putInt(position + size - Integer.BYTES, ~(i + round));
+                }
+                Set<ByteBuffer> nioBuffers = Collections.newSetFromMap(new IdentityHashMap<ByteBuffer, Boolean>());
+                for (int i = 0; i < count; i++) {
+                    ByteBuf buf = bufs.get(i);
+                    assertThat(buf.getInt(0)).isEqualTo(i + round);
+                    assertThat(buf.getInt(size - Integer.BYTES)).isEqualTo(~(i + round));
+                    nioBuffers.add(buf.internalNioBuffer(0, size));
+                }
+                assertThat(nioBuffers).hasSize(count);
+                for (ByteBuf buf : bufs) {
+                    buf.release();
+                }
+                bufs.clear();
+            }
+        } finally {
+            for (ByteBuf buf : bufs) {
+                buf.release();
+            }
+        }
+    }
+
+    @Test
+    public void testInternalNioBufferFollowsTheBufferToAnotherSegment() {
+        AdaptiveByteBufAllocator allocator = newAllocator(true);
+        ByteBuf buf = allocator.directBuffer(100, 1 << 20);
+        try {
+            ByteBuffer nioBuffer = buf.internalNioBuffer(10, 90);
+            assertThat(nioBuffer.remaining()).isEqualTo(90);
+            nioBuffer.put(nioBuffer.position(), (byte) 1);
+            assertThat(buf.getByte(10)).isEqualTo((byte) 1);
+
+            // growing beyond its segment moves the buffer to another segment, with another view
+            int newCapacity = 128 * 1024;
+            buf.capacity(newCapacity);
+            assertThat(buf.getByte(10)).isEqualTo((byte) 1);
+            nioBuffer = buf.internalNioBuffer(0, newCapacity);
+            assertThat(nioBuffer.remaining()).isEqualTo(newCapacity);
+            nioBuffer.put(nioBuffer.position() + newCapacity - 1, (byte) 2);
+            assertThat(buf.getByte(newCapacity - 1)).isEqualTo((byte) 2);
+        } finally {
+            buf.release();
+        }
     }
 
     // with leak detection, the allocator wraps the AdaptiveByteBuf
